@@ -1,0 +1,259 @@
+from PIL import Image, ImageDraw
+import numpy as np
+import os
+import cv2
+from scipy.signal import convolve2d
+def raw_to_png(input_filename, width, height, output_pngname):
+    """
+    处理流程：
+        1. 以指定宽高和像素位深读取raw图
+        2. 转换为numpy数组
+        3. reshape
+        4. 转换为小端序字节流
+        5. 写入二进制文件
+    """
+
+    raw_data = open(input_filename, 'rb').read()
+    data = np.frombuffer(raw_data, dtype=np.uint16) # 系統預設端序（x86/64 通常是小端）
+    d_le = np.frombuffer(raw_data, dtype='<u2')  # 强制小端
+    d_be = np.frombuffer(raw_data, dtype='>u2')  # 强制大端
+    # for name, d in [('LE', d_le), ('BE', d_be)]:
+    #     print(f"--- {name} ---")
+    #     print("max:", d.max(), "min:", d.min())
+    #     for bit in [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15]:
+    #         n = ((d >> bit) & 1).sum()
+    #         print(f"  Bit {bit:2d}: {n} / {len(d)}")
+    # # 检查是否某些bit从未使用(确定位深)
+    # for bit in range(16):
+    #     bit_set = (data >> bit) & 1
+    #     print(f"Bit {bit:2d}: {bit_set.sum()} / {len(data)} pixels set")
+    data = (d_be >> 6).astype(np.uint16)  # 10-bit, 0~1023
+    data = data.reshape(height, width)[5:-1, :]
+    data_comp = focused_pixel_compensation_chs(data)  # 返回是一个浮点数array
+    data_16bit = np.clip(np.round(data_comp * (65535.0 / 1023.0)),
+                         0, 65535).astype(np.uint16)  # 等效 <<6，但不会溢出
+    bgr = cv2.cvtColor(data_16bit, cv2.COLOR_BayerBG2BGR) # demosaic
+    y = (0.299 * bgr[:, :, 2].astype(np.float32)
+         + 0.587 * bgr[:, :, 1].astype(np.float32)
+         + 0.114 * bgr[:, :, 0].astype(np.float32))
+    y = np.clip(np.round(y), 0, 65535).astype(np.uint16)
+    cv2.imwrite(output_pngname, cv2.resize(y,None,fx=0.5,fy=0.5, interpolation=cv2.INTER_AREA))
+
+
+def png_to_raw(png_path, raw_output_path):
+    """
+    处理流程：
+        1. 读取16位大端序PNG
+        2. 转换为numpy数组
+        3. 移除单通道维度
+        4. 转换为小端序字节流
+        5. 写入二进制文件
+    """
+    # 读取16位大端序图像
+    img = Image.open(png_path)
+    # 转换为numpy数组，取三通道平均
+    img_array = np.array(img)  # shape=(height, width)
+    gray_array = img_array.mean(axis=2)
+    # 确保数据是uint16类型
+    # if gray_array.dtype != np.uint16:
+    #     arr = (gray_array.astype(np.uint16) * 257)  # 255 → 65535 映射（65535=257*255）
+    # else:
+    #     arr = gray_array
+    if img_array.ndim == 2: # 灰度图
+        arr = img_array
+    elif img_array.ndim == 3: # RGBA or RGB 取单通道
+        gray = img_array[..., 0]
+        if gray.dtype == np.uint8:
+            # 8-bit → 16-bit：先放大再取整（255*257=65535）
+            arr = gray.astype(np.uint16) * 257
+        elif gray.dtype == np.uint16:
+            arr = gray
+        elif gray.dtype == np.int32:
+            arr = np.clip(gray, 0, 65535).astype(np.uint16)
+        else:
+            # float32/64 等：先取整再截断，向下截断和负数回绕
+            arr = np.clip(np.round(gray.astype(np.float64)), 0, 65535).astype(np.uint16)
+    else:
+        print("unsupported type of png")
+        return
+    # 转换字节序（大端->小端）
+    # raw_data = arr.byteswap().tobytes()
+    # 写入二进制文件
+    # with open(raw_output_path, 'wb') as f:
+    #     f.write(arr)
+    arr.astype('<u2').tofile(raw_output_path)
+    print(f"成功转换 {os.path.basename(png_path)} 为RAW格式")
+
+    # # 归一化到 8 位
+    # arr8 = (arr / arr.max() * 255).astype(np.uint8)
+    # # 构造 RGB 通道：R=灰度, B=灰度, G=较弱
+    # rgb = np.stack([arr8 // 2, arr8 // 4, arr8], axis=-1)
+    # colored_img = Image.fromarray(rgb, mode='RGB')
+    # colored_img.save(output_pngname)
+
+def focused_pixel_compensation_chs(data):
+    """
+    根据 MATLAB 逻辑重写的对焦像素补偿：
+    处理 HL (L/R) 和 VT (T/B) 两组点。
+    对于每个基准点 (Y, X)：
+      HL: 补偿 (Y, X) [对角平均] 和 (Y, X+1) [偏置十字平均]
+      VT: 补偿 (Y, X) [对角平均] 和 (Y+1, X) [偏置十字平均]
+    注意：Python 索引从 0 开始，因此 MATLAB 的 (Y, X) 对应 Python 的 (r, c)
+    """
+    h, w = data.shape
+    result = data.copy().astype(np.float64)
+
+    # --- 生成坐标 (完全保留你之前的逻辑) ---
+    # CHS 第一组 (对应 HL)
+    rows1 = np.arange(3, h, 8)
+    cols1 = np.arange(2, w, 8)
+    r1_grid, c1_grid = np.meshgrid(rows1, cols1, indexing='ij')
+    r1 = r1_grid.ravel()
+    c1 = c1_grid.ravel()
+
+    # CHS 第二组 (对应 VT)
+    rows2 = np.arange(6, h, 8)
+    cols2 = np.arange(7, w, 8)
+    r2_grid, c2_grid = np.meshgrid(rows2, cols2, indexing='ij')
+    r2 = r2_grid.ravel()
+    c2 = c2_grid.ravel()
+
+    # --- 处理 HL (第一组点) ---
+    # 过滤边界：需要用到 Y-1, X+3, Y+2, Y-2 等，因此边界要留出足够的余量
+    valid1 = (r1 >= 2) & (r1 < h - 2) & (c1 >= 1) & (c1 < w - 3)
+    r1, c1 = r1[valid1], c1[valid1]
+    # 在 rows, cols = rows[valid], cols[valid] 之后
+    # 假设当前是 RGGB 排列（(0,0) 是 R，(0,1) 是 G，(1,0) 是 G，(1,1) 是 B）
+    # 检查坐标的奇偶性
+
+    if len(r1) > 0:
+        # 1. 补偿 (Y, X) [L 像素] -> 对角平均
+        # 对应: mean([(Y-1, X-1), (Y-1, X+1), (Y+1, X-1), (Y+1, X+1)])
+        val_L = np.mean([
+            data[r1 - 1, c1 - 1],
+            data[r1 - 1, c1 + 1],
+            data[r1 + 1, c1 - 1],
+            data[r1 + 1, c1 + 1]
+        ], axis=0)
+        result[r1, c1] = val_L
+
+        # 2. 补偿 (Y, X+1) [R 像素] -> 偏置十字平均
+        # 对应: mean([(Y, X-1), (Y, X+3), (Y+2, X+1), (Y-2, X+1)])
+        val_R = np.mean([
+            data[r1, c1 - 1],
+            data[r1, c1 + 3],
+            data[r1 + 2, c1 + 1],
+            data[r1 - 2, c1 + 1]
+        ], axis=0)
+        result[r1, c1 + 1] = val_R
+
+    # --- 处理 VT (第二组点) ---
+    # 过滤边界：需要用到 Y+3, X+2, X-2 等
+    valid2 = (r2 >= 2) & (r2 < h - 3) & (c2 >= 2) & (c2 < w - 2)
+    r2, c2 = r2[valid2], c2[valid2]
+
+    if len(r2) > 0:
+        # 3. 补偿 (Y, X) [T 像素] -> 对角平均
+        # 对应: mean([(Y-1, X-1), (Y-1, X+1), (Y+1, X-1), (Y+1, X+1)])
+        val_T = np.mean([
+            data[r2 - 1, c2 - 1],
+            data[r2 - 1, c2 + 1],
+            data[r2 + 1, c2 - 1],
+            data[r2 + 1, c2 + 1]
+        ], axis=0)
+        result[r2, c2] = val_T
+
+        # 4. 补偿 (Y+1, X) [B 像素] -> 偏置十字平均
+        # 对应: mean([(Y+1, X-2), (Y+1, X+2), (Y-1, X), (Y+3, X)])
+        val_B = np.mean([
+            data[r2 + 1, c2 - 2],
+            data[r2 + 1, c2 + 2],
+            data[r2 - 1, c2],
+            data[r2 + 3, c2]
+        ], axis=0)
+        result[r2 + 1, c2] = val_B
+    return result
+
+def focused_pixel_compensation_boi(data):
+    """
+    对指定位置data(5:8:h,1:4:w)与data(1:8:h,3:4:w)的像素取一个 5×5 邻域，❌
+    对指定位置data(2:4:h,0:8:w)与data(0:4:h,4:8:w)的像素取一个 5×5 邻域，✅
+    此处需要注意matlab索引从1开始，python从0开始；并且二维数组的索引是y坐标在前，x坐标在后
+    然后只取邻域中 (0,2)、(4,2)、(2,0)、(2,4) 四个位置的像素值，最后求均值，用均值替代原像素值
+    """
+    h, w = data.shape
+    result = data.copy().astype(np.float64)
+
+    # 使用meshgrid确保行列数量匹配
+    # start:stop:step 生成第一组位置
+    rows1 = np.arange(3, h, 8) # CHS
+    cols1 = np.arange(2, w, 8)
+    r1_grid, c1_grid = np.meshgrid(rows1, cols1, indexing='ij')
+    r1 = r1_grid.ravel()
+    c1 = c1_grid.ravel()
+
+    # 生成第二组位置
+    rows2 = np.arange(6, h, 8) # CHS
+    cols2 = np.arange(7, w, 8)
+    r2_grid, c2_grid = np.meshgrid(rows2, cols2, indexing='ij')
+    r2 = r2_grid.ravel()
+    c2 = c2_grid.ravel()
+
+    # 合并所有位置
+    rows = np.concatenate([r1, r2]) #全部y坐标
+    cols = np.concatenate([c1, c2]) #全部x坐标
+
+    # # 验证长度匹配
+    # print(f"位置数量: {len(rows)}")
+    # print(f"rows长度: {len(rows)}, cols长度: {len(cols)}")
+    # assert len(rows) == len(cols), "rows和cols长度不匹配"
+
+    # 过滤边界
+    valid = (rows >= 2) & (rows < h - 2) & (cols >= 2) & (cols < w - 2)
+    rows, cols = rows[valid], cols[valid]
+
+    # 采样点偏移（十字形邻域）
+    dr = np.array([0, 4, 2, 2]) - 2 #[-2, 2, 0, 0]
+    dc = np.array([2, 2, 0, 4]) - 2 #[0, 0, -2, 2]
+
+    # 批量提取值，二维数组索引时，第一个参数就是行
+    # rows是所有有效的y坐标，形状(N, )的一维向量。rows[:, None]把它扩展成(N, 1)矩阵（以便进行广播操作）。
+    # 加上dr(形状(4, ))会广播成(N, 4)，表示每个点的4个偏移行坐标。
+    # values.mean(axis=1) → 对每个点的 4 个邻域值取平均，得到 (N,)。然后把这个平均值写入 result 的对应位置 (rows, cols)
+    if len(rows) > 0:
+        # temp = rows[:, None] + dr
+        values = data[rows[:, None] + dr, cols[:, None] + dc]
+        result[rows, cols] = values.mean(axis=1)
+
+    return result
+
+
+if __name__== "__main__":
+    # png_folder = input('please input png/raw folder path:\n')
+    # width = int(input('please input raw image width:\n'))
+    # height = int(input('please input raw image height:\n'))
+    png_folder = r'C:\Users\G1657747\Desktop\20260415'
+    # raw_folder = r'C:\Users\G1657747\Desktop\BOI_TestBench_SFR_C7'
+    raw_folder = r'D:\ProgramFiles\CHS_FACA_FlareGridTest_250528B\ConverterFolder\GB'
+    width = 4902
+    height = 4896
+    convert_mode = 'raw2png'
+    if convert_mode == 'png2raw':
+        for filename in os.listdir(png_folder):
+            # 检查文件扩展名是否为.png
+            if filename.endswith('.png'):
+                parts = filename.split('.')
+                input_filename = os.path.join(png_folder, filename)
+                output_rawname = os.path.join(png_folder, f"{parts[0]}.raw")
+                png_to_raw(input_filename,output_rawname)
+                print('processing ' + filename)
+    else:
+        for filename in os.listdir(raw_folder):
+            # 检查文件扩展名是否为.raw
+            if filename.endswith('.raw'):
+                parts = filename.split('.')
+                input_filename = os.path.join(raw_folder, filename)
+                output_pngname = os.path.join(raw_folder, f"{parts[0]}.png")
+                # output_pngname = os.path.join(raw_folder, f"{parts[0].split('_')[-4]}_{parts[0].split('_')[5]}.png")
+                raw_to_png(input_filename, width, height, output_pngname)
+                print('processing ' + filename)
